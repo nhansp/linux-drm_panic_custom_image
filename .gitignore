@@ -6,3 +6,6 @@
 *.ppm
 out/
 __pycache__/
+
+# Screenshots shown in the README
+!docs/screenshots/*.png
