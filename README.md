@@ -46,3 +46,7 @@ CONFIG_DRM_PANIC_IMAGE="/absolute/path/to/panic.ppm"
 | [docs/configuration.md](docs/configuration.md) | Kernel options, and how to see the panic screen |
 | [docs/testing.md](docs/testing.md) | Testing in QEMU, and what has been tested so far |
 | [docs/limits.md](docs/limits.md) | Known limits |
+
+## License
+
+GPL-2.0, the same as the Linux kernel. See [LICENSE](LICENSE).
