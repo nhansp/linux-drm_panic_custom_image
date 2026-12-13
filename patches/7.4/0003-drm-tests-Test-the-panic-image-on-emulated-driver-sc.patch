@@ -1,0 +1,574 @@
+From 976c1f5a6e4ccd325873452543e2e6a399c2be33 Mon Sep 17 00:00:00 2001
+From: nhansp <nhan.094.vn@gmail.com>
+Date: Sun, 13 Dec 2026 07:43:34 +0700
+Subject: [PATCH 3/3] drm/tests: Test the panic image on emulated driver
+ scanout buffers
+
+Draw the user panic screen into scanout buffers set up the way i915,
+xe, amdgpu and virtio-gpu hand them to drm_panic when a compositor owns
+the framebuffer: linear and DPT Y-tile and 4-tile layouts, system pages
+and VRAM, register-based VRAM access, and XRGB8888 and XRGB2101010.
+Decode each buffer back to XRGB8888, at 1920x1080 and at 640x480, and
+compare it with a linear render. Check that nothing lands outside the
+screen or in pitch or tile padding.
+
+The decoded screens are exported as PPM files in debugfs.
+---
+ drivers/gpu/drm/Kconfig.debug                 |  10 +
+ drivers/gpu/drm/tests/Makefile                |   2 +
+ .../gpu/drm/tests/drm_panic_image_emul_test.c | 512 ++++++++++++++++++
+ 3 files changed, 524 insertions(+)
+ create mode 100644 drivers/gpu/drm/tests/drm_panic_image_emul_test.c
+
+diff --git a/drivers/gpu/drm/Kconfig.debug b/drivers/gpu/drm/Kconfig.debug
+index b909cd0a619f..ce3eb3397a72 100644
+--- a/drivers/gpu/drm/Kconfig.debug
++++ b/drivers/gpu/drm/Kconfig.debug
+@@ -57,6 +57,16 @@ config DRM_KUNIT_TEST_HELPERS
+ 	help
+ 	  KUnit Helpers for KMS drivers.
+ 
++config DRM_PANIC_IMAGE_KUNIT_TEST
++	bool "KUnit tests for the panic image on emulated driver scanout buffers" if !KUNIT_ALL_TESTS
++	depends on DRM_PANIC && DRM_KMS_HELPER && DEBUG_FS && KUNIT=y
++	default KUNIT_ALL_TESTS
++	help
++	  Draw the user panic screen into scanout buffers set up the way
++	  i915, xe, amdgpu and virtio-gpu set them up for a compositor-owned
++	  framebuffer, and check the scanned-out result against a linear
++	  render. The decoded screens are kept in debugfs.
++
+ config DRM_KUNIT_TEST
+ 	tristate "KUnit tests for DRM" if !KUNIT_ALL_TESTS
+ 	depends on DRM && KUNIT && MMU
+diff --git a/drivers/gpu/drm/tests/Makefile b/drivers/gpu/drm/tests/Makefile
+index 42207df1d1c8..eeb0ab45471a 100644
+--- a/drivers/gpu/drm/tests/Makefile
++++ b/drivers/gpu/drm/tests/Makefile
+@@ -29,3 +29,5 @@ obj-$(CONFIG_DRM_KUNIT_TEST) += \
+ 	drm_kunit_edid.o
+ 
+ CFLAGS_drm_mm_test.o := $(DISABLE_STRUCTLEAK_PLUGIN)
++
++obj-$(CONFIG_DRM_PANIC_IMAGE_KUNIT_TEST) += drm_panic_image_emul_test.o
+diff --git a/drivers/gpu/drm/tests/drm_panic_image_emul_test.c b/drivers/gpu/drm/tests/drm_panic_image_emul_test.c
+new file mode 100644
+index 000000000000..ed278968bc2d
+--- /dev/null
++++ b/drivers/gpu/drm/tests/drm_panic_image_emul_test.c
+@@ -0,0 +1,512 @@
++// SPDX-License-Identifier: GPL-2.0 or MIT
++/*
++ * Draw the user panic screen into scanout buffers set up the way i915, xe,
++ * amdgpu and virtio-gpu set them up for a compositor-owned framebuffer, read
++ * each buffer back the way the display engine scans it out, and compare the
++ * result with a plain linear render.
++ *
++ * The decoded screens are kept in debugfs, under drm_panic_image_emul/, as
++ * binary PPM files.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/highmem.h>
++#include <linux/io.h>
++#include <linux/vmalloc.h>
++
++#include <kunit/test.h>
++
++#include <drm/drm_fourcc.h>
++#include <drm/drm_panic.h>
++#include <drm/drm_panic_helper.h>
++
++MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
++
++#define EMUL_CANARY	0xa5a5a5a5
++
++#define YTILE_WIDTH	32
++#define YTILE_HEIGHT	32
++#define YTILE_SIZE	(YTILE_WIDTH * YTILE_HEIGHT * 4)
++
++/* Same layout as intel_ytile_get_offset() in i915/display/intel_plane.c */
++static unsigned int emul_ytile_offset(unsigned int width, unsigned int x, unsigned int y)
++{
++	unsigned int width_in_blocks = DIV_ROUND_UP(width, 32);
++	unsigned int swizzle;
++	u32 offset;
++
++	offset = ((y / YTILE_HEIGHT) * width_in_blocks + (x / YTILE_WIDTH)) * YTILE_SIZE;
++	x = x % YTILE_WIDTH;
++	y = y % YTILE_HEIGHT;
++	swizzle = (x & 3) | ((y & 0x1f) << 2) | ((x & 0x1c) << 5);
++	return offset + swizzle * 4;
++}
++
++/* Same layout as intel_4tile_get_offset() in i915/display/intel_plane.c */
++static unsigned int emul_4tile_offset(unsigned int width, unsigned int x, unsigned int y)
++{
++	unsigned int width_in_blocks = DIV_ROUND_UP(width, 32);
++	unsigned int swizzle;
++	u32 offset;
++
++	offset = ((y / YTILE_HEIGHT) * width_in_blocks + (x / YTILE_WIDTH)) * YTILE_SIZE;
++	x = x % YTILE_WIDTH;
++	y = y % YTILE_HEIGHT;
++	swizzle = (x & 3) | ((y & 3) << 2) | ((x & 0xc) << 2) | (y & 4) << 4 |
++		  ((x & 0x10) << 3) | ((y & 0x18) << 5);
++	return offset + swizzle * 4;
++}
++
++enum emul_access {
++	EMUL_HELPER_MAP,
++	EMUL_HELPER_MAP_IOMEM,
++	EMUL_HELPER_PAGES,
++	EMUL_INTEL_MAP_SET_PIXEL,
++	EMUL_INTEL_PAGE_SET_PIXEL,
++	EMUL_XE_VRAM_SET_PIXEL,
++	EMUL_AMDGPU_MMIO_SET_PIXEL,
++};
++
++struct emul_profile {
++	const char *name;
++	u32 format;
++	unsigned int pitch_align;
++	unsigned int (*tiling)(unsigned int width, unsigned int x, unsigned int y);
++	enum emul_access access;
++};
++
++static const struct emul_profile emul_profiles[] = {
++	{ "i915-linear-pages", DRM_FORMAT_XRGB8888, 64, NULL, EMUL_INTEL_PAGE_SET_PIXEL },
++	{ "i915-linear-pages-xrgb2101010", DRM_FORMAT_XRGB2101010, 64, NULL,
++	  EMUL_INTEL_PAGE_SET_PIXEL },
++	{ "i915-dpt-ytile-map", DRM_FORMAT_XRGB8888, 0, emul_ytile_offset,
++	  EMUL_INTEL_MAP_SET_PIXEL },
++	{ "i915-dpt-ytile-pages", DRM_FORMAT_XRGB8888, 0, emul_ytile_offset,
++	  EMUL_INTEL_PAGE_SET_PIXEL },
++	{ "i915-dpt-4tile-pages", DRM_FORMAT_XRGB8888, 0, emul_4tile_offset,
++	  EMUL_INTEL_PAGE_SET_PIXEL },
++	{ "xe-4tile-system-pages", DRM_FORMAT_XRGB8888, 0, emul_4tile_offset,
++	  EMUL_INTEL_PAGE_SET_PIXEL },
++	{ "xe-4tile-vram", DRM_FORMAT_XRGB8888, 0, emul_4tile_offset, EMUL_XE_VRAM_SET_PIXEL },
++	{ "xe-linear-vram-xrgb2101010", DRM_FORMAT_XRGB2101010, 64, NULL,
++	  EMUL_XE_VRAM_SET_PIXEL },
++	{ "amdgpu-vram-mmio", DRM_FORMAT_XRGB8888, 256, NULL, EMUL_AMDGPU_MMIO_SET_PIXEL },
++	{ "amdgpu-vram-mmio-xrgb2101010", DRM_FORMAT_XRGB2101010, 256, NULL,
++	  EMUL_AMDGPU_MMIO_SET_PIXEL },
++	{ "amdgpu-kmap-iomem", DRM_FORMAT_XRGB8888, 256, NULL, EMUL_HELPER_MAP_IOMEM },
++	{ "virtio-shmem-pages", DRM_FORMAT_XRGB8888, 0, NULL, EMUL_HELPER_PAGES },
++};
++
++struct emul_size {
++	unsigned int width;
++	unsigned int height;
++};
++
++static const struct emul_size emul_sizes[] = {
++	{ 1920, 1080 },
++	{ 640, 480 },
++};
++
++struct emul_case {
++	const struct emul_profile *profile;
++	unsigned int size;
++};
++
++/* Every profile at every size, filled in by emul_suite_init() */
++static struct emul_case emul_cases[ARRAY_SIZE(emul_profiles) * ARRAY_SIZE(emul_sizes)];
++
++struct emul_fb {
++	struct page **pages;
++	unsigned int n_pages;
++	void *vaddr;
++	unsigned int out_of_bounds;
++	int page;
++	void *kmap;
++	struct iosys_map vram;
++};
++
++static u32 *emul_reference[ARRAY_SIZE(emul_sizes)];
++static struct dentry *emul_dir;
++
++static size_t emul_fb_size(const struct emul_profile *p, const struct emul_size *sz,
++			   unsigned int *pitch)
++{
++	unsigned int cpp = drm_format_info(p->format)->cpp[0];
++
++	if (p->tiling) {
++		*pitch = round_up(sz->width, YTILE_WIDTH) * 4;
++		return (size_t)*pitch * round_up(sz->height, YTILE_HEIGHT);
++	}
++	*pitch = p->pitch_align ? round_up(sz->width * cpp, p->pitch_align) : sz->width * cpp;
++	return (size_t)*pitch * sz->height;
++}
++
++static int emul_fb_alloc(struct emul_fb *fb, size_t size)
++{
++	unsigned int i;
++
++	fb->n_pages = DIV_ROUND_UP(size, PAGE_SIZE);
++	fb->pages = kvcalloc(fb->n_pages, sizeof(*fb->pages), GFP_KERNEL);
++	if (!fb->pages)
++		return -ENOMEM;
++	for (i = 0; i < fb->n_pages; i++) {
++		fb->pages[i] = alloc_page(GFP_KERNEL);
++		if (!fb->pages[i])
++			return -ENOMEM;
++	}
++	fb->vaddr = vmap(fb->pages, fb->n_pages, VM_MAP, PAGE_KERNEL);
++	if (!fb->vaddr)
++		return -ENOMEM;
++	memset32(fb->vaddr, EMUL_CANARY, fb->n_pages * PAGE_SIZE / 4);
++	fb->page = -1;
++	return 0;
++}
++
++static void emul_fb_free(struct emul_fb *fb)
++{
++	unsigned int i;
++
++	if (fb->vaddr)
++		vunmap(fb->vaddr);
++	for (i = 0; fb->pages && i < fb->n_pages; i++)
++		if (fb->pages[i])
++			__free_page(fb->pages[i]);
++	kvfree(fb->pages);
++}
++
++static bool emul_in_bounds(struct drm_scanout_buffer *sb, unsigned int x, unsigned int y)
++{
++	struct emul_fb *fb = sb->private;
++
++	if (x < sb->width && y < sb->height)
++		return true;
++	fb->out_of_bounds++;
++	return false;
++}
++
++static unsigned int emul_offset(struct drm_scanout_buffer *sb, const struct emul_profile *p,
++				unsigned int x, unsigned int y)
++{
++	if (p->tiling)
++		return p->tiling(sb->width, x, y);
++	return y * sb->pitch[0] + x * sb->format->cpp[0];
++}
++
++static const struct emul_profile *emul_current;
++
++/* i915_gem_object_panic_map_set_pixel() */
++static void emul_intel_map_set_pixel(struct drm_scanout_buffer *sb, unsigned int x,
++				     unsigned int y, u32 color)
++{
++	if (!emul_in_bounds(sb, x, y))
++		return;
++	iosys_map_wr(&sb->map[0], emul_current->tiling(sb->width, x, y), u32, color);
++}
++
++/* i915_gem_object_panic_page_set_pixel() and xe_panic_page_set_pixel() for system memory */
++static void emul_intel_page_set_pixel(struct drm_scanout_buffer *sb, unsigned int x,
++				      unsigned int y, u32 color)
++{
++	struct emul_fb *fb = sb->private;
++	unsigned int offset, new_page;
++
++	if (!emul_in_bounds(sb, x, y))
++		return;
++	offset = emul_offset(sb, emul_current, x, y);
++	new_page = offset >> PAGE_SHIFT;
++	offset = offset % PAGE_SIZE;
++	if (new_page != fb->page) {
++		if (fb->kmap)
++			kunmap_local(fb->kmap);
++		fb->page = new_page;
++		fb->kmap = kmap_local_page_try_from_panic(fb->pages[fb->page]);
++	}
++	if (fb->kmap) {
++		u32 *pix = fb->kmap + offset;
++		*pix = color;
++	}
++}
++
++/* xe_panic_page_set_pixel() for VRAM, with VRAM emulated by contiguous memory */
++static void emul_xe_vram_set_pixel(struct drm_scanout_buffer *sb, unsigned int x,
++				   unsigned int y, u32 color)
++{
++	struct emul_fb *fb = sb->private;
++	unsigned int offset, new_page;
++
++	if (!emul_in_bounds(sb, x, y))
++		return;
++	offset = emul_offset(sb, emul_current, x, y);
++	new_page = offset >> PAGE_SHIFT;
++	offset = offset % PAGE_SIZE;
++	if (new_page != fb->page) {
++		iosys_map_set_vaddr_iomem(&fb->vram,
++					  (void __iomem *)(fb->vaddr + new_page * PAGE_SIZE));
++		fb->page = new_page;
++	}
++	iosys_map_wr(&fb->vram, offset, u32, color);
++}
++
++/* amdgpu_display_set_pixel(), with the MM_INDEX/MM_DATA window emulated by writel() */
++static void emul_amdgpu_mmio_set_pixel(struct drm_scanout_buffer *sb, unsigned int x,
++				       unsigned int y, u32 color)
++{
++	struct emul_fb *fb = sb->private;
++
++	if (!emul_in_bounds(sb, x, y))
++		return;
++	writel(color, (void __iomem *)(fb->vaddr + x * 4 + y * sb->pitch[0]));
++}
++
++static u32 emul_decode(u32 format, const void *px)
++{
++	u32 v;
++
++	switch (format) {
++	case DRM_FORMAT_XRGB8888:
++		return *(const u32 *)px & 0x00ffffff;
++	case DRM_FORMAT_XRGB2101010:
++		v = *(const u32 *)px;
++		return ((v >> 22) & 0xff) << 16 | ((v >> 12) & 0xff) << 8 | ((v >> 2) & 0xff);
++	}
++	return 0;
++}
++
++static void emul_export(const char *name, const u32 *img, unsigned int width,
++			unsigned int height)
++{
++	struct debugfs_blob_wrapper *blob;
++	size_t hdr_len, size;
++	unsigned int i;
++	char hdr[32];
++	u8 *data;
++
++	hdr_len = scnprintf(hdr, sizeof(hdr), "P6\n%u %u\n255\n", width, height);
++	size = hdr_len + (size_t)width * height * 3;
++	blob = kzalloc_obj(*blob, GFP_KERNEL);
++	data = vmalloc(size);
++	if (!blob || !data) {
++		kfree(blob);
++		vfree(data);
++		return;
++	}
++	memcpy(data, hdr, hdr_len);
++	for (i = 0; i < width * height; i++) {
++		data[hdr_len + i * 3] = img[i] >> 16;
++		data[hdr_len + i * 3 + 1] = img[i] >> 8;
++		data[hdr_len + i * 3 + 2] = img[i];
++	}
++	blob->data = data;
++	blob->size = size;
++	debugfs_create_blob(name, 0444, emul_dir, blob);
++}
++
++static int emul_draw(struct kunit *test, const struct emul_profile *p,
++		     const struct emul_size *sz, struct emul_fb *fb,
++		     struct drm_scanout_buffer *sb)
++{
++	unsigned int pitch;
++	size_t size = emul_fb_size(p, sz, &pitch);
++
++	KUNIT_ASSERT_EQ(test, emul_fb_alloc(fb, size), 0);
++
++	memset(sb, 0, sizeof(*sb));
++	sb->format = drm_format_info(p->format);
++	sb->width = sz->width;
++	sb->height = sz->height;
++	sb->pitch[0] = pitch;
++	sb->private = fb;
++	emul_current = p;
++
++	switch (p->access) {
++	case EMUL_HELPER_MAP:
++		iosys_map_set_vaddr(&sb->map[0], fb->vaddr);
++		break;
++	case EMUL_HELPER_MAP_IOMEM:
++		iosys_map_set_vaddr_iomem(&sb->map[0], (void __iomem *)fb->vaddr);
++		break;
++	case EMUL_HELPER_PAGES:
++		sb->pages = fb->pages;
++		break;
++	case EMUL_INTEL_MAP_SET_PIXEL:
++		iosys_map_set_vaddr(&sb->map[0], fb->vaddr);
++		sb->set_pixel = emul_intel_map_set_pixel;
++		break;
++	case EMUL_INTEL_PAGE_SET_PIXEL:
++		sb->set_pixel = emul_intel_page_set_pixel;
++		break;
++	case EMUL_XE_VRAM_SET_PIXEL:
++		sb->set_pixel = emul_xe_vram_set_pixel;
++		break;
++	case EMUL_AMDGPU_MMIO_SET_PIXEL:
++		sb->set_pixel = emul_amdgpu_mmio_set_pixel;
++		break;
++	}
++
++	return drm_panic_helper_draw_screen_user(sb, 0x00ffffff, 0x00000000);
++}
++
++static u32 *emul_scanout(const struct emul_profile *p, struct emul_fb *fb,
++			 struct drm_scanout_buffer *sb, unsigned int *untouched)
++{
++	u32 *img = vmalloc(array_size(sb->width * sb->height, sizeof(u32)));
++	unsigned int x, y;
++
++	if (!img)
++		return NULL;
++	*untouched = 0;
++	for (y = 0; y < sb->height; y++) {
++		for (x = 0; x < sb->width; x++) {
++			const void *px = fb->vaddr + emul_offset(sb, p, x, y);
++
++			if (*(const u32 *)px == EMUL_CANARY)
++				(*untouched)++;
++			img[y * sb->width + x] = emul_decode(p->format, px);
++		}
++	}
++	return img;
++}
++
++static unsigned int emul_padding_writes(const struct emul_profile *p, struct emul_fb *fb,
++					struct drm_scanout_buffer *sb)
++{
++	unsigned int written = 0, x, y;
++
++	if (p->tiling) {
++		for (y = 0; y < round_up(sb->height, YTILE_HEIGHT); y++)
++			for (x = 0; x < round_up(sb->width, YTILE_WIDTH); x++)
++				if ((x >= sb->width || y >= sb->height) &&
++				    *(u32 *)(fb->vaddr + p->tiling(sb->width, x, y)) != EMUL_CANARY)
++					written++;
++		return written;
++	}
++	for (y = 0; y < sb->height; y++) {
++		const u8 *row = fb->vaddr + y * sb->pitch[0];
++
++		for (x = sb->width * sb->format->cpp[0]; x < sb->pitch[0]; x++)
++			if (row[x] != 0xa5)
++				written++;
++	}
++	return written;
++}
++
++static int emul_suite_init(struct kunit_suite *suite)
++{
++	static const struct emul_profile ref = {
++		"reference-linear-map", DRM_FORMAT_XRGB8888, 0, NULL, EMUL_HELPER_MAP
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(emul_cases); i++) {
++		emul_cases[i].profile = &emul_profiles[i / ARRAY_SIZE(emul_sizes)];
++		emul_cases[i].size = i % ARRAY_SIZE(emul_sizes);
++	}
++
++	emul_dir = debugfs_create_dir("drm_panic_image_emul", NULL);
++	drm_panic_helper_set_description("sysrq triggered crash");
++
++	for (i = 0; i < ARRAY_SIZE(emul_sizes); i++) {
++		const struct emul_size *sz = &emul_sizes[i];
++		struct drm_scanout_buffer sb = {};
++		struct emul_fb fb = {};
++		unsigned int pitch, untouched;
++		char name[64];
++		int ret;
++
++		ret = emul_fb_alloc(&fb, emul_fb_size(&ref, sz, &pitch));
++		if (!ret) {
++			emul_current = &ref;
++			sb.format = drm_format_info(ref.format);
++			sb.width = sz->width;
++			sb.height = sz->height;
++			sb.pitch[0] = pitch;
++			sb.private = &fb;
++			iosys_map_set_vaddr(&sb.map[0], fb.vaddr);
++			ret = drm_panic_helper_draw_screen_user(&sb, 0x00ffffff, 0x00000000);
++		}
++		if (!ret) {
++			emul_reference[i] = emul_scanout(&ref, &fb, &sb, &untouched);
++			if (!emul_reference[i] || untouched)
++				ret = -EINVAL;
++		}
++		emul_fb_free(&fb);
++		if (ret)
++			return ret;
++
++		snprintf(name, sizeof(name), "reference-linear-map@%ux%u.ppm",
++			 sz->width, sz->height);
++		emul_export(name, emul_reference[i], sz->width, sz->height);
++	}
++	return 0;
++}
++
++static void emul_suite_exit(struct kunit_suite *suite)
++{
++	drm_panic_helper_clear_description();
++}
++
++static void emul_case_name(const struct emul_case *c, char *desc)
++{
++	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "%s@%ux%u", c->profile->name,
++		 emul_sizes[c->size].width, emul_sizes[c->size].height);
++}
++
++static void emul_case_desc(struct emul_case *c, char *desc)
++{
++	emul_case_name(c, desc);
++}
++
++KUNIT_ARRAY_PARAM(emul, emul_cases, emul_case_desc);
++
++static void drm_test_panic_image_emul(struct kunit *test)
++{
++	const struct emul_case *c = test->param_value;
++	const struct emul_profile *p = c->profile;
++	const struct emul_size *sz = &emul_sizes[c->size];
++	const u32 *ref = emul_reference[c->size];
++	struct drm_scanout_buffer sb;
++	struct emul_fb fb = {};
++	unsigned int untouched, mismatches = 0, i;
++	char name[KUNIT_PARAM_DESC_SIZE + 4];
++	u32 *img;
++
++	KUNIT_ASSERT_NOT_NULL(test, ref);
++	KUNIT_ASSERT_EQ(test, emul_draw(test, p, sz, &fb, &sb), 0);
++	if (fb.kmap)
++		kunmap_local(fb.kmap);
++
++	img = emul_scanout(p, &fb, &sb, &untouched);
++	KUNIT_ASSERT_NOT_NULL(test, img);
++
++	for (i = 0; i < sz->width * sz->height; i++)
++		if (img[i] != ref[i])
++			mismatches++;
++
++	KUNIT_EXPECT_EQ(test, fb.out_of_bounds, 0);
++	KUNIT_EXPECT_EQ(test, untouched, 0);
++	KUNIT_EXPECT_EQ(test, emul_padding_writes(p, &fb, &sb), 0);
++	KUNIT_EXPECT_EQ(test, mismatches, 0);
++
++	emul_case_name(c, name);
++	strlcat(name, ".ppm", sizeof(name));
++	emul_export(name, img, sz->width, sz->height);
++	vfree(img);
++	emul_fb_free(&fb);
++}
++
++static struct kunit_case drm_panic_image_emul_cases[] = {
++	KUNIT_CASE_PARAM(drm_test_panic_image_emul, emul_gen_params),
++	{}
++};
++
++static struct kunit_suite drm_panic_image_emul_suite = {
++	.name = "drm_panic_image_emul",
++	.suite_init = emul_suite_init,
++	.suite_exit = emul_suite_exit,
++	.test_cases = drm_panic_image_emul_cases,
++};
++
++kunit_test_suites(&drm_panic_image_emul_suite);
++
++MODULE_DESCRIPTION("Emulated driver scanout buffers for the drm_panic image");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

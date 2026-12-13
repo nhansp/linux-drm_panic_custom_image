@@ -1,0 +1,377 @@
+From b4d913dcc64fc5406d7b39ff8743da98ecce3c78 Mon Sep 17 00:00:00 2001
+From: nhansp <nhan.094.vn@gmail.com>
+Date: Sun, 13 Dec 2026 07:43:34 +0700
+Subject: [PATCH 1/3] drm/panic: Draw a built-in image on the user panic screen
+
+Add CONFIG_DRM_PANIC_IMAGE, the path to a binary PPM that is built into
+the kernel and drawn in full color above the message on the "user" panic
+screen. It is scaled to fit the viewport the QR code screen uses: nearest
+pixel when shrinking, bilinear when enlarging. It goes through the
+scanout buffer's set_pixel, map or pages, like the rest of the screen.
+
+The image does not depend on CONFIG_LOGO, so the boot console keeps no
+logo.
+
+The user screen test no longer expects only black and white bytes when
+an image is configured.
+---
+ drivers/gpu/drm/Kconfig                       |  15 ++
+ drivers/gpu/drm/Makefile                      |   5 +
+ drivers/gpu/drm/drm_panic_helper.c            | 222 +++++++++++++++++-
+ drivers/gpu/drm/drm_panic_image.S             |   9 +
+ drivers/gpu/drm/tests/drm_panic_helper_test.c |   4 +
+ 5 files changed, 251 insertions(+), 4 deletions(-)
+ create mode 100644 drivers/gpu/drm/drm_panic_image.S
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 61111d50b1c6..a498aed1e99a 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -96,6 +96,21 @@ config DRM_PANIC_SCREEN
+ 	  or by writing to /sys/module/drm/parameters/panic_screen sysfs entry
+ 	  Default is "user"
+ 
++config DRM_PANIC_IMAGE
++	string "Image to show on the user panic screen"
++	depends on DRM_PANIC
++	default ""
++	help
++	  Path to a binary PPM (P6) image with 8-bit channels. It is built
++	  into the kernel and drawn in full color above the message on the
++	  "user" panic screen, scaled to fit the viewport the QR code screen
++	  uses. A relative path is taken from the kernel source tree.
++	  Leave empty to show no image.
++
++config DRM_PANIC_HAS_IMAGE
++	def_bool DRM_PANIC_IMAGE != ""
++	depends on DRM_PANIC
++
+ config DRM_PANIC_SCREEN_QR_CODE
+ 	bool "Add a panic screen with a QR code"
+ 	depends on DRM_PANIC && RUST
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 2c6bc093a923..2f38a5db2ead 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -158,6 +158,11 @@ drm_kms_helper-y := \
+ 	drm_vblank_helper.o
+ drm_kms_helper-$(CONFIG_DRM_PANIC_HELPER) += drm_panic_helper.o
+ drm_kms_helper-$(CONFIG_DRM_PANIC_SCREEN_QR_CODE) += drm_panic_helper_qr.o
++drm_kms_helper-$(CONFIG_DRM_PANIC_HAS_IMAGE) += drm_panic_image.o
++
++drm_panic_image_file := $(if $(filter /%,$(CONFIG_DRM_PANIC_IMAGE)),$(CONFIG_DRM_PANIC_IMAGE),$(srctree)/$(CONFIG_DRM_PANIC_IMAGE))
++AFLAGS_drm_panic_image.o := -DDRM_PANIC_IMAGE_FILE=\"$(drm_panic_image_file)\"
++$(obj)/drm_panic_image.o: $(drm_panic_image_file)
+ obj-$(CONFIG_DRM_KMS_HELPER) += drm_kms_helper.o
+ 
+ #
+diff --git a/drivers/gpu/drm/drm_panic_helper.c b/drivers/gpu/drm/drm_panic_helper.c
+index 8913c3d22e8d..8a1901f9d968 100644
+--- a/drivers/gpu/drm/drm_panic_helper.c
++++ b/drivers/gpu/drm/drm_panic_helper.c
+@@ -1,10 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0 or MIT
+ 
++#include <linux/ctype.h>
+ #include <linux/export.h>
+ #include <linux/font.h>
+ #include <linux/highmem.h>
+ #include <linux/iosys-map.h>
+ #include <linux/linux_logo.h>
++#include <linux/math64.h>
+ #include <linux/utsname.h>
+ #include <linux/zlib.h>
+ 
+@@ -88,6 +90,70 @@ static int __init drm_panic_helper_setup_logo(void)
+ }
+ #endif
+ 
++static struct {
++	const u8 *rgb;
++	unsigned int width;
++	unsigned int height;
++} panic_image;
++
++#ifdef CONFIG_DRM_PANIC_HAS_IMAGE
++extern const u8 drm_panic_image[];
++extern const u8 drm_panic_image_end[];
++
++static const u8 *ppm_read_uint(const u8 *p, const u8 *end, unsigned int *val)
++{
++	const u8 *start;
++
++	*val = 0;
++	while (p < end && (isspace(*p) || *p == '#')) {
++		if (*p == '#')
++			while (p < end && *p != '\n')
++				p++;
++		else
++			p++;
++	}
++	start = p;
++	while (p < end && isdigit(*p) && *val < 65536)
++		*val = *val * 10 + (*p++ - '0');
++
++	return p == start ? NULL : p;
++}
++
++static void __init drm_panic_helper_setup_image(void)
++{
++	const u8 *p = drm_panic_image;
++	const u8 *end = drm_panic_image_end;
++	unsigned int width, height, maxval;
++
++	if (end - p < 2 || p[0] != 'P' || p[1] != '6')
++		goto invalid;
++	p = ppm_read_uint(p + 2, end, &width);
++	if (!p)
++		goto invalid;
++	p = ppm_read_uint(p, end, &height);
++	if (!p)
++		goto invalid;
++	p = ppm_read_uint(p, end, &maxval);
++	if (!p || p >= end || !isspace(*p) || maxval != 255 || !width || !height)
++		goto invalid;
++	p++;
++	if (end - p < size_mul(size_mul(width, height), 3))
++		goto invalid;
++
++	panic_image.rgb = p;
++	panic_image.width = width;
++	panic_image.height = height;
++	return;
++
++invalid:
++	pr_warn("drm_panic: CONFIG_DRM_PANIC_IMAGE is not an 8-bit binary PPM, ignoring it\n");
++}
++#else
++static void __init drm_panic_helper_setup_image(void)
++{
++}
++#endif
++
+ /*
+  *  Blit & Fill functions
+  */
+@@ -362,6 +428,120 @@ static void drm_panic_helper_fill(struct drm_scanout_buffer *sb, struct drm_rect
+ 	}
+ }
+ 
++static void drm_panic_helper_write_map(struct iosys_map *map, unsigned int offset, u32 color,
++				       unsigned int cpp)
++{
++	switch (cpp) {
++	case 2:
++		iosys_map_wr(map, offset, u16, color);
++		break;
++	case 3:
++		iosys_map_wr(map, offset, u8, (color & 0x000000FF) >> 0);
++		iosys_map_wr(map, offset + 1, u8, (color & 0x0000FF00) >> 8);
++		iosys_map_wr(map, offset + 2, u8, (color & 0x00FF0000) >> 16);
++		break;
++	case 4:
++		iosys_map_wr(map, offset, u32, color);
++		break;
++	default:
++		pr_debug_once("Can't blit with pixel width %d\n", cpp);
++	}
++}
++
++/* Map a destination pixel to a source position in 32.32 fixed point, by pixel centres */
++static u64 panic_image_src_pos(unsigned int d, u64 step, unsigned int src_len)
++{
++	u64 pos = ((2 * (u64)d + 1) * step) >> 1;
++	u64 max = (u64)(src_len - 1) << 32;
++
++	pos = pos > (1ULL << 31) ? pos - (1ULL << 31) : 0;
++	return min(pos, max);
++}
++
++static u32 panic_image_bilinear(unsigned int x, unsigned int y, u64 x_step, u64 y_step)
++{
++	u64 fx = panic_image_src_pos(x, x_step, panic_image.width);
++	u64 fy = panic_image_src_pos(y, y_step, panic_image.height);
++	unsigned int x0 = fx >> 32, y0 = fy >> 32;
++	unsigned int x1 = min(x0 + 1, panic_image.width - 1);
++	unsigned int y1 = min(y0 + 1, panic_image.height - 1);
++	unsigned int wx = (fx >> 24) & 0xff, wy = (fy >> 24) & 0xff;
++	const u8 *r0 = panic_image.rgb + (size_t)y0 * panic_image.width * 3;
++	const u8 *r1 = panic_image.rgb + (size_t)y1 * panic_image.width * 3;
++	u32 rgb = 0;
++	int c;
++
++	for (c = 0; c < 3; c++) {
++		u32 top = r0[x0 * 3 + c] * (256 - wx) + r0[x1 * 3 + c] * wx;
++		u32 bot = r1[x0 * 3 + c] * (256 - wx) + r1[x1 * 3 + c] * wx;
++
++		rgb = rgb << 8 | ((top * (256 - wy) + bot * wy + 0x8000) >> 16);
++	}
++	return rgb;
++}
++
++static void drm_panic_helper_draw_image(struct drm_scanout_buffer *sb,
++					const struct drm_rect *clip)
++{
++	unsigned int cpp = sb->format->cpp[0];
++	u64 x_step = div_u64((u64)panic_image.width << 32, drm_rect_width(clip));
++	u64 y_step = div_u64((u64)panic_image.height << 32, drm_rect_height(clip));
++	/* Blend neighbours when enlarging, take the nearest pixel when shrinking */
++	bool smooth = drm_rect_width(clip) > panic_image.width;
++	unsigned int page = ~0;
++	void *vaddr = NULL;
++	unsigned int x, y;
++
++	for (y = 0; y < drm_rect_height(clip); y++) {
++		const u8 *row = panic_image.rgb +
++				(size_t)((y * y_step) >> 32) * panic_image.width * 3;
++
++		for (x = 0; x < drm_rect_width(clip); x++) {
++			const u8 *px = row + ((x * x_step) >> 32) * 3;
++			unsigned int dx = clip->x1 + x;
++			unsigned int dy = clip->y1 + y;
++			unsigned int offset, new_page;
++			u32 rgb, color;
++
++			if (smooth)
++				rgb = panic_image_bilinear(x, y, x_step, y_step);
++			else
++				rgb = px[0] << 16 | px[1] << 8 | px[2];
++			color = drm_draw_color_from_xrgb8888(rgb, sb->format->format);
++
++			if (sb->set_pixel) {
++				sb->set_pixel(sb, dx, dy, color);
++				continue;
++			}
++
++			offset = dy * sb->pitch[0] + dx * cpp;
++			if (!sb->pages) {
++				drm_panic_helper_write_map(&sb->map[0], offset, color, cpp);
++				continue;
++			}
++
++			new_page = offset >> PAGE_SHIFT;
++			offset = offset % PAGE_SIZE;
++			if (new_page != page) {
++				if (vaddr)
++					kunmap_local(vaddr);
++				page = new_page;
++				vaddr = kmap_local_page_try_from_panic(sb->pages[page]);
++			}
++			if (!vaddr)
++				continue;
++
++			if (cpp == 3 && offset + 3 > PAGE_SIZE)
++				drm_panic_helper_write_pixel24_xpage(vaddr, sb->pages[page + 1],
++								     offset, color);
++			else
++				drm_panic_helper_write_pixel(vaddr, offset, color, cpp);
++		}
++	}
++	if (vaddr)
++		kunmap_local(vaddr);
++}
++
+ static unsigned int get_max_line_len(const struct drm_panic_line *lines, int len)
+ {
+ 	int i;
+@@ -439,8 +619,9 @@ VISIBLE_IF_KUNIT int drm_panic_helper_draw_screen_user(struct drm_scanout_buffer
+ 						       u32 fg_color, u32 bg_color)
+ {
+ 	const struct font_desc *font = get_default_font(sb->width, sb->height, NULL, NULL);
+-	struct drm_rect r_screen, r_logo, r_msg;
++	struct drm_rect r_screen, r_logo, r_msg, r_image;
+ 	unsigned int msg_width, msg_height;
++	bool draw_image = false;
+ 
+ 	if (!font || font->width > sb->width || font->height > sb->height)
+ 		return -EINVAL;
+@@ -455,13 +636,45 @@ VISIBLE_IF_KUNIT int drm_panic_helper_draw_screen_user(struct drm_scanout_buffer
+ 	msg_height = min(panic_msg_lines * font->height, sb->height);
+ 	r_msg = DRM_RECT_INIT(0, 0, msg_width, msg_height);
+ 
+-	/* Center the panic message */
+-	drm_rect_translate(&r_msg, (sb->width - r_msg.x2) / 2, (sb->height - r_msg.y2) / 2);
++	if (panic_image.rgb) {
++		/* Fit the image in the same viewport as the QR code screen */
++		unsigned int max_size = min(3 * sb->width / 4, 3 * sb->height / 4);
++		unsigned int w = panic_image.width;
++		unsigned int h = panic_image.height;
++		int v_margin;
++
++		if (w > h) {
++			h = div_u64((u64)h * max_size, w);
++			w = max_size;
++		} else {
++			w = div_u64((u64)w * max_size, h);
++			h = max_size;
++		}
++
++		v_margin = sb->height - h - msg_height;
++		if (w && h && v_margin >= 0) {
++			v_margin /= 5;
++			r_image = DRM_RECT_INIT((sb->width - w) / 2, 2 * v_margin, w, h);
++			drm_rect_translate(&r_msg, (sb->width - msg_width) / 2,
++					   3 * v_margin + h);
++			draw_image = true;
++		}
++	}
++
++	if (!draw_image) {
++		/* Center the panic message */
++		drm_rect_translate(&r_msg, (sb->width - r_msg.x2) / 2,
++				   (sb->height - r_msg.y2) / 2);
++	}
+ 
+ 	/* Fill with the background color, and draw text on top */
+ 	drm_panic_helper_fill(sb, &r_screen, bg_color);
+ 
+-	if (!drm_rect_overlap(&r_logo, &r_msg))
++	if (draw_image)
++		drm_panic_helper_draw_image(sb, &r_image);
++
++	if (!drm_rect_overlap(&r_logo, &r_msg) &&
++	    !(draw_image && drm_rect_overlap(&r_logo, &r_image)))
+ 		drm_panic_helper_logo_draw(sb, &r_logo, font, fg_color);
+ 
+ 	draw_txt_rectangle(sb, font, panic_msg, panic_msg_lines, true, &r_msg, fg_color);
+@@ -908,6 +1121,7 @@ EXPORT_SYMBOL(drm_plane_helper_display_panic_screen);
+ int __init drm_panic_helper_init(void)
+ {
+ 	drm_panic_helper_setup_logo();
++	drm_panic_helper_setup_image();
+ 	drm_panic_helper_qr_init();
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/drm_panic_image.S b/drivers/gpu/drm/drm_panic_image.S
+new file mode 100644
+index 000000000000..1908551c5f30
+--- /dev/null
++++ b/drivers/gpu/drm/drm_panic_image.S
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 or MIT */
++
++	.section .rodata, "a"
++	.balign 8
++	.globl drm_panic_image
++drm_panic_image:
++	.incbin DRM_PANIC_IMAGE_FILE
++	.globl drm_panic_image_end
++drm_panic_image_end:
+diff --git a/drivers/gpu/drm/tests/drm_panic_helper_test.c b/drivers/gpu/drm/tests/drm_panic_helper_test.c
+index d0366e10d8c1..ac85c024841f 100644
+--- a/drivers/gpu/drm/tests/drm_panic_helper_test.c
++++ b/drivers/gpu/drm/tests/drm_panic_helper_test.c
+@@ -20,6 +20,10 @@ MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
+ 
+ static void drm_panic_check_color_byte(struct kunit *test, u8 b)
+ {
++	/* The panic image is drawn in full color */
++	if (IS_ENABLED(CONFIG_DRM_PANIC_HAS_IMAGE))
++		return;
++
+ 	KUNIT_EXPECT_TRUE(test, (b == 0 || b == 0xff));
+ }
+ 
+-- 
+2.43.0
+

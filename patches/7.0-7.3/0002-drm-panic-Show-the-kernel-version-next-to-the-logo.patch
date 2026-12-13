@@ -1,0 +1,108 @@
+From 6aa7c9dc03195672bf67b82e86452744d26bbe6c Mon Sep 17 00:00:00 2001
+From: nhansp <nhan.094.vn@gmail.com>
+Date: Sun, 13 Dec 2026 07:40:40 +0700
+Subject: [PATCH 2/3] drm/panic: Show the kernel version next to the logo
+
+Draw the uname -a string to the right of the ASCII logo on the user
+panic screen. It wraps at spaces over at most as many lines as the logo
+is tall, stops short of the image or the message, and is left out when
+not even one word fits.
+---
+ drivers/gpu/drm/drm_panic.c | 73 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 72 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/drm_panic.c b/drivers/gpu/drm/drm_panic.c
+index 100b126f10f3..af6d3cb1d2e0 100644
+--- a/drivers/gpu/drm/drm_panic.c
++++ b/drivers/gpu/drm/drm_panic.c
+@@ -657,6 +657,74 @@ static void drm_panic_logo_draw(struct drm_scanout_buffer *sb, struct drm_rect *
+ 				   fg_color);
+ }
+ 
++static char uname_buf[5 * (__NEW_UTS_LEN + 1)];
++
++static unsigned int uname_right_limit(const struct drm_rect *r_logo, const struct drm_rect *r,
++				      unsigned int x, unsigned int right, unsigned int gap)
++{
++	if (r && r->y1 < r_logo->y2 && r->y2 > r_logo->y1 && r->x1 >= x + gap)
++		right = min(right, r->x1 - gap);
++	return right;
++}
++
++static void drm_panic_draw_uname(struct drm_scanout_buffer *sb,
++				 const struct font_desc *font,
++				 const struct drm_rect *r_logo,
++				 const struct drm_rect *r_msg,
++				 const struct drm_rect *r_image, u32 fg_color)
++{
++	const struct new_utsname *uts = init_utsname();
++	struct drm_panic_line lines[ARRAY_SIZE(logo_ascii)];
++	unsigned int x = r_logo->x2 + 2 * font->width;
++	unsigned int right = sb->width;
++	unsigned int cols, n = 0, max_len = 0;
++	struct drm_rect r_txt;
++	const char *p, *end;
++
++	right = uname_right_limit(r_logo, r_msg, x, right, font->width);
++	right = uname_right_limit(r_logo, r_image, x, right, font->width);
++	if (right < x + font->width)
++		return;
++	cols = (right - x) / font->width;
++
++	p = uname_buf;
++	end = p + scnprintf(uname_buf, sizeof(uname_buf), "%s %s %s %s %s",
++			    uts->sysname, uts->nodename, uts->release, uts->version,
++			    uts->machine);
++
++	/*
++	 * Wrap at spaces, on at most as many lines as the logo is tall. Give up
++	 * rather than split a word, except on the last line.
++	 */
++	while (p < end && n < ARRAY_SIZE(lines)) {
++		unsigned int len = min_t(size_t, end - p, cols);
++
++		if (p + len < end && n + 1 < ARRAY_SIZE(lines)) {
++			unsigned int brk = len;
++
++			while (brk && p[brk] != ' ')
++				brk--;
++			if (!brk)
++				return;
++			len = brk;
++		}
++		lines[n].txt = p;
++		lines[n].len = len;
++		max_len = max(max_len, len);
++		n++;
++		p += len;
++		while (p < end && *p == ' ')
++			p++;
++	}
++
++	r_txt = DRM_RECT_INIT(x, r_logo->y1 + (drm_rect_height(r_logo) - n * font->height) / 2,
++			      max_len * font->width, n * font->height);
++	if (drm_rect_overlap(&r_txt, r_msg) || (r_image && drm_rect_overlap(&r_txt, r_image)))
++		return;
++
++	draw_txt_rectangle(sb, font, lines, n, false, &r_txt, fg_color);
++}
++
+ static void draw_panic_screen_user(struct drm_scanout_buffer *sb)
+ {
+ 	u32 fg_color = drm_draw_color_from_xrgb8888(CONFIG_DRM_PANIC_FOREGROUND_COLOR,
+@@ -716,8 +784,11 @@ static void draw_panic_screen_user(struct drm_scanout_buffer *sb)
+ 		drm_panic_draw_image(sb, &r_image);
+ 
+ 	if (!drm_rect_overlap(&r_logo, &r_msg) &&
+-	    !(draw_image && drm_rect_overlap(&r_logo, &r_image)))
++	    !(draw_image && drm_rect_overlap(&r_logo, &r_image))) {
+ 		drm_panic_logo_draw(sb, &r_logo, font, fg_color);
++		drm_panic_draw_uname(sb, font, &r_logo, &r_msg,
++				     draw_image ? &r_image : NULL, fg_color);
++	}
+ 
+ 	draw_txt_rectangle(sb, font, panic_msg, panic_msg_lines, true, &r_msg, fg_color);
+ }
+-- 
+2.43.0
+
