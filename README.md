@@ -64,11 +64,13 @@ scripts/mkppm.sh photo.jpg panic.ppm 810x810    # smaller, enough for 1080p scre
 ```
 
 Size matters because the kernel keeps the picture uncompressed, at 3 bytes per
-pixel. An 810x1080 picture adds 2.6 MB. On 7.0 to 7.3 that lands in the `drm`
-module and on 7.4 in `drm_kms_helper`, or in the kernel image itself if those
-are built in. A larger picture doesn't look any better, because the kernel
-never draws it bigger than the square it fits into. That square is 810 pixels
-on a 1080p screen and 1080 pixels on a phone that is 1440 pixels wide.
+pixel, so an 810x1080 picture adds 2.6 MB. On 7.0 to 7.3 the picture is stored
+in the `drm` module, and on 7.4 in `drm_kms_helper`. If those are built into
+the kernel, the picture is part of the kernel image instead.
+
+A larger picture doesn't look any better, because the kernel never draws it
+bigger than the square it fits into. That square is 810 pixels on a 1080p
+screen, and 1080 pixels on a phone that is 1440 pixels wide.
 
 ## Configuring the kernel
 
@@ -118,29 +120,34 @@ scripts/qemu/run.py out/kernel/arch/arm64/boot/Image out/initramfs/initramfs.cpi
 panic screen as `desktop.png` and `panic.png`. Its options:
 
 - `--size` sets the screen resolution. The default is 1920x1080.
-- `--kunit` also runs the test suite from patch 3. The script prints the
-  result, and saves the screen drawn for each imitated driver in
-  `out/run/emul/`, along with a contact sheet showing them all.
+- `--kunit` also runs the test suite from patch 3 and prints its result. The
+  screen drawn for each imitated driver is saved in `out/run/emul/`, together
+  with a contact sheet that shows them all side by side.
 - `--headless` runs without a window.
 - `--keep` leaves the window open on the panic screen.
 
-The test suite sets up the screen buffer the way each driver below does when a
-desktop owns the screen, draws the panic screen into it, and reads it back:
+The test suite sets up a screen buffer the way a driver does when a desktop
+owns the screen. It draws the panic screen into that buffer and then reads it
+back. It covers these drivers:
 
-| Driver | Buffer layouts tested |
-|---|---|
-| i915 | linear, also in 10-bit colour; Y-tiled, mapped and as pages; 4-tiled |
-| xe | 4-tiled in system memory; 4-tiled in video memory; linear in video memory with 10-bit colour |
-| amdgpu | video memory written through registers, in 8-bit and 10-bit colour; mapped video memory |
-| virtio-gpu | shared memory pages |
+- **i915:** a linear buffer, in 8-bit and in 10-bit colour, and Y-tiled and
+  4-tiled buffers. The Y-tiled buffer is tested both mapped and as a list of
+  pages.
+- **xe:** 4-tiled buffers in system memory and in video memory, and a linear
+  buffer in video memory with 10-bit colour.
+- **amdgpu:** video memory that can only be written through the card's
+  registers, in 8-bit and in 10-bit colour, and video memory that is mapped
+  into the kernel.
+- **virtio-gpu:** a buffer made of shared memory pages.
 
-Each layout is tested at 1920x1080 and at 640x480. To pass, the screen read
-back has to match a plain linear drawing pixel for pixel, and nothing may be
-written outside the visible screen.
+Each of these is tested at 1920x1080 and at 640x480. To pass, the screen that
+is read back has to match a plain linear drawing pixel for pixel. Nothing may
+be written outside the visible screen either.
 
-To run the scripts you need `qemu-system-aarch64`, clang and lld (or set
-`LLVM=0` and `CROSS_COMPILE` to use GCC), `aarch64-linux-gnu-gcc` to build the
-fake desktop, Python 3 with Pillow, and ImageMagick for `mkppm.sh`.
+To run the scripts you need `qemu-system-aarch64`, clang and lld. If you would
+rather build with GCC, set `LLVM=0` and point `CROSS_COMPILE` at your
+toolchain. The fake desktop is built with `aarch64-linux-gnu-gcc`. The scripts
+also need Python 3 with Pillow, and `mkppm.sh` needs ImageMagick.
 
 ## What has been tested
 
@@ -153,9 +160,9 @@ fake desktop, Python 3 with Pillow, and ImageMagick for `mkppm.sh`.
 
 ## Known limits
 
-- **Rotated screens:** drm_panic doesn't know about screen rotation, so on a
-  panel mounted sideways, as in some tablets, the whole panic screen comes out
-  sideways. That's how the unpatched panic screen behaves too.
+- **Rotated screens:** drm_panic doesn't know about screen rotation. On a
+  panel that is mounted sideways, as in some tablets, the whole panic screen
+  comes out sideways. The unpatched panic screen behaves the same way.
 - **Compressed Intel framebuffers:** if i915 can't turn off a framebuffer's
   compression at panic time, the whole panic screen comes out garbled, text
   included. That's unpatched behaviour as well, and the tests don't cover it.
