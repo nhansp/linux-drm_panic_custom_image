@@ -1,62 +1,78 @@
 # linux-drm_panic_custom_image
 
-Kernel patches that show your own full-colour image on the drm_panic screen,
-the screen Linux draws over the desktop when the kernel panics.
+When the Linux kernel panics on a machine with a graphical desktop, drm_panic
+replaces whatever is on screen with a short message and an ASCII Tux. These
+patches let you add a full-colour picture of your own to that screen.
 
-## What the patches do
+## What you get
 
-- `CONFIG_DRM_PANIC_IMAGE` takes the path to a binary PPM. The image is built
-  into the kernel and drawn above the panic message on the `user` panic screen.
-- The image is scaled into the viewport the QR code screen uses: a square
-  three quarters the length of the screen's shorter side. Shrinking takes the
-  nearest pixel and enlarging blends neighbours (bilinear). The message sits
-  below the image with the QR screen's spacing: two fifths of the spare height
-  above the image, one fifth between, two fifths below.
-- The output of `uname -a` is printed to the right of the ASCII Tux. It wraps
-  at spaces over at most seven lines, Tux's height, stops short of the image,
-  and is left out when not even one word fits.
-- The image is independent of `CONFIG_LOGO`, so the boot console stays as it
-  is.
-- The image is drawn the same way as the rest of the panic screen: through the
-  driver's `set_pixel` callback, its mapped buffer, or its page list. Every
-  driver that supports drm_panic should show it.
+The panic screen keeps its usual message and ASCII Tux, and gains two things:
 
-If the PPM isn't valid, the kernel prints a warning at boot and shows the
-stock screen.
+- **Your picture**, drawn above the message. It's built into the kernel from a
+  file you choose when you configure the kernel.
+- **The output of `uname -a`**, printed to the right of Tux, so the screen
+  shows which kernel crashed.
 
-## Patches
+The picture is sized the way the QR code panic screen sizes its code. It fills
+a square that is three quarters as long as the screen's shorter side, keeping
+its own proportions, and the message goes below it with the same spacing the
+QR screen uses. When the picture has to shrink, each screen pixel takes the
+nearest pixel of the picture. When it has to grow, neighbouring pixels are
+blended, so it doesn't turn blocky.
 
-| Directory | Kernels | drm_panic drawing code lives in |
+The `uname -a` text wraps at spaces onto as many as seven lines, the height of
+Tux. It stops before it reaches the picture. When there isn't room for even
+one word, it's left out.
+
+The patches don't touch the boot logo. Your picture only appears when the
+kernel panics.
+
+The picture is drawn through the same paths as the rest of the panic screen,
+so any driver that can show the panic screen should show the picture too. If
+the picture file isn't valid, the kernel prints a warning at boot and falls
+back to the normal panic screen.
+
+## The patches
+
+drm_panic's drawing code moved to a new file in 7.4, so there are two sets:
+
+| Directory | For kernels | Drawing code lives in |
 |---|---|---|
-| `patches/7.4` | 7.4-rc1 | `drivers/gpu/drm/drm_panic_helper.c` |
 | `patches/7.0-7.3` | 7.0, 7.1, 7.2 and 7.3 | `drivers/gpu/drm/drm_panic.c` |
+| `patches/7.4` | 7.4-rc1 | `drivers/gpu/drm/drm_panic_helper.c` |
 
-Each directory holds the same three patches:
+Both sets contain the same three patches:
 
-1. The image itself. This patch also relaxes the upstream drm_panic KUnit
-   test, which otherwise expects only black and white pixels.
-2. `uname -a` next to Tux.
-3. A KUnit suite that emulates the drivers' scanout buffers. You only need it
-   for testing.
+1. **The picture.** This patch also adjusts drm_panic's existing KUnit test,
+   which would otherwise fail because it expects only black and white pixels.
+2. **`uname -a` next to Tux.**
+3. **A test suite** that imitates how real graphics drivers hand their screen
+   to drm_panic. You only need it to run the tests described below.
 
-Apply them with `git am patches/<dir>/*.patch`, or with `patch -p1` outside
-git. The 7.0-7.3 set applies cleanly to all four tags.
+To apply a set, run `git am patches/<directory>/*.patch` in the kernel tree,
+or use `patch -p1` if the tree isn't a git checkout.
 
-## Making the image
+## Preparing your picture
+
+The kernel reads the picture as a binary PPM file with 8-bit colour. The
+`mkppm.sh` script converts a photo into that format and shrinks it to a
+sensible size:
 
 ```sh
-scripts/mkppm.sh photo.jpg panic.ppm            # fits it in 1080x1080
-scripts/mkppm.sh photo.jpg panic.ppm 810x810    # smaller, for 1080p screens
+scripts/mkppm.sh photo.jpg panic.ppm            # at most 1080x1080
+scripts/mkppm.sh photo.jpg panic.ppm 810x810    # smaller, enough for 1080p screens
 ```
 
-The kernel stores the image uncompressed at 3 bytes per pixel, so a 810x1080
-image adds 2.6 MB to whatever holds drm_panic. That is the drm module on
-7.0-7.3 and the drm_kms_helper module on 7.4, or the kernel image itself when
-they're built in. A source larger than the biggest viewport you will see gains
-nothing. The viewport is 810 pixels at 1080p and 1080 pixels on a 1440 pixel
-wide phone.
+Size matters because the kernel keeps the picture uncompressed, at 3 bytes per
+pixel. An 810x1080 picture adds 2.6 MB. On 7.0 to 7.3 that lands in the `drm`
+module and on 7.4 in `drm_kms_helper`, or in the kernel image itself if those
+are built in. A larger picture doesn't look any better, because the kernel
+never draws it bigger than the square it fits into. That square is 810 pixels
+on a 1080p screen and 1080 pixels on a phone that is 1440 pixels wide.
 
 ## Configuring the kernel
+
+Set these options:
 
 ```
 CONFIG_DRM_PANIC=y
@@ -64,29 +80,32 @@ CONFIG_DRM_PANIC_SCREEN="user"
 CONFIG_DRM_PANIC_IMAGE="/absolute/path/to/panic.ppm"
 ```
 
-A relative path is taken from the kernel source tree. The image only appears
-on the `user` screen, so a kernel that defaults to `qr_code` needs either
-`CONFIG_DRM_PANIC_SCREEN="user"` or `drm.panic_screen=user` on the command
-line. Arch's kernel defaults to `qr_code` and Ubuntu's to `user`. The
-background and foreground colours still come from
+A relative path is read from the kernel source tree.
+
+The picture only shows on the `user` panic screen. Ubuntu's kernel uses that
+screen already. Arch's uses the QR code screen instead, so there you need to
+set `CONFIG_DRM_PANIC_SCREEN="user"` or boot with `drm.panic_screen=user`.
+
+The background and text colours still come from
 `CONFIG_DRM_PANIC_BACKGROUND_COLOR` and `CONFIG_DRM_PANIC_FOREGROUND_COLOR`.
 
-To see the screen on a running machine, `echo c > /proc/sysrq-trigger` panics
-it for real. With `CONFIG_DRM_PANIC_DEBUG`, each plane also gets a
-`drm_panic_plane_*` file in debugfs that draws the screen without crashing.
-Kernel lockdown blocks writes to debugfs under Secure Boot, though.
+To see the result, you can crash the machine on purpose with
+`echo c > /proc/sysrq-trigger`. If the kernel has `CONFIG_DRM_PANIC_DEBUG`,
+debugfs also offers a `drm_panic_plane_*` file per display plane that draws
+the panic screen without crashing. Under Secure Boot, though, kernel lockdown
+stops you from writing to debugfs.
 
-A kernel you build yourself has to be signed with a key enrolled in MOK to
-boot under Secure Boot, as with any custom kernel. These patches don't change
-that.
+Like any kernel you build yourself, this one has to be signed with a key
+enrolled in MOK before it will boot under Secure Boot.
 
 ## Testing in QEMU
 
-The scripts in `scripts/qemu` build an arm64 kernel with virtio-gpu and boot
-it with an initramfs whose `/init` behaves like a compositor. It takes the
-screen as DRM master with its own framebuffer, draws a desktop, and triggers
-`sysrq-c` five seconds later. That is the situation on a normal desktop
-system, where the panic has to draw into the compositor's buffer.
+You can try the patches without crashing your own machine. The scripts in
+`scripts/qemu` build an arm64 kernel and boot it in QEMU with a small program
+that behaves like a desktop. That program takes over the screen with its own
+framebuffer, draws a fake desktop on it, and crashes the kernel five seconds
+later. This is what happens on a real desktop system, where the panic screen
+has to be drawn into the desktop's own framebuffer.
 
 ```sh
 scripts/qemu/build-kernel.sh ~/linux out/kernel panic.ppm
@@ -95,47 +114,51 @@ scripts/qemu/run.py out/kernel/arch/arm64/boot/Image out/initramfs/initramfs.cpi
 	--size 1080x2400 --kunit
 ```
 
-`run.py` opens a QEMU window and saves `desktop.png` and `panic.png`. With
-`--kunit` it also runs the emulation suite at boot, prints its result, and
-writes each emulated driver's screen to `out/run/emul/`, with a contact sheet.
-Use `--headless` to run without a window and `--keep` to leave the window open
-on the panic screen.
+`run.py` opens a QEMU window and saves screenshots of the desktop and of the
+panic screen as `desktop.png` and `panic.png`. Its options:
 
-The emulation suite draws the panic screen into scanout buffers set up the way
-the drivers hand them to drm_panic when a compositor owns the framebuffer:
+- `--size` sets the screen resolution. The default is 1920x1080.
+- `--kunit` also runs the test suite from patch 3. The script prints the
+  result, and saves the screen drawn for each imitated driver in
+  `out/run/emul/`, along with a contact sheet showing them all.
+- `--headless` runs without a window.
+- `--keep` leaves the window open on the panic screen.
 
-| Driver | Emulated cases |
+The test suite sets up the screen buffer the way each driver below does when a
+desktop owns the screen, draws the panic screen into it, and reads it back:
+
+| Driver | Buffer layouts tested |
 |---|---|
-| i915 | linear pages; linear pages at XRGB2101010; DPT Y-tile mapped; DPT Y-tile pages; DPT 4-tile pages |
-| xe | 4-tile system pages; 4-tile VRAM; linear VRAM at XRGB2101010 |
-| amdgpu | VRAM through `MM_INDEX`/`MM_DATA` at XRGB8888 and XRGB2101010; mapped VRAM as iomem |
-| virtio-gpu | shmem pages |
+| i915 | linear, also in 10-bit colour; Y-tiled, mapped and as pages; 4-tiled |
+| xe | 4-tiled in system memory; 4-tiled in video memory; linear in video memory with 10-bit colour |
+| amdgpu | video memory written through registers, in 8-bit and 10-bit colour; mapped video memory |
+| virtio-gpu | shared memory pages |
 
-Each case runs at 1920x1080 and at 640x480. The scanned-out result has to
-match a linear render exactly, with nothing written outside the screen or into
-pitch or tile padding.
+Each layout is tested at 1920x1080 and at 640x480. To pass, the screen read
+back has to match a plain linear drawing pixel for pixel, and nothing may be
+written outside the visible screen.
 
-The scripts need `qemu-system-aarch64`, clang and lld (or set `LLVM=0` and
-`CROSS_COMPILE`), `aarch64-linux-gnu-gcc` for the static `/init`, Python 3
-with Pillow, and ImageMagick for `mkppm.sh`.
+To run the scripts you need `qemu-system-aarch64`, clang and lld (or set
+`LLVM=0` and `CROSS_COMPILE` to use GCC), `aarch64-linux-gnu-gcc` to build the
+fake desktop, Python 3 with Pillow, and ImageMagick for `mkppm.sh`.
 
 ## What has been tested
 
-- 7.0 and 7.4-rc1, built with `scripts/qemu/build-kernel.sh` and run with
-  `run.py --kunit` in QEMU (arm64, virtio-gpu): all 24 emulation cases pass,
-  and the real panic over the compositor's buffer shows the image at
-  1920x1080 and 1080x2400.
-- 7.1, 7.2 and 7.3: the 7.0-7.3 patches apply cleanly. They weren't built.
-- Nothing has run on real hardware yet.
+- **7.0 and 7.4-rc1:** built with `build-kernel.sh` and run with
+  `run.py --kunit`. All 24 test cases pass, and a real panic over the fake
+  desktop shows the picture at 1920x1080 and at 1080x2400.
+- **7.1, 7.2 and 7.3:** the patches apply cleanly, but these kernels haven't
+  been built.
+- **Real hardware:** nothing has been tried yet.
 
-## Limits
+## Known limits
 
-- The input has to be a P6 PPM with 8-bit channels. `mkppm.sh` produces that
-  from anything ImageMagick reads.
-- drm_panic doesn't handle rotated panels, so a portrait panel mounted
-  sideways shows the whole screen sideways. This is upstream behaviour.
-- When i915 can't turn off a framebuffer's CCS compression at panic time, the
-  panic screen comes out garbled, text included. This is upstream behaviour
-  too, and the emulation doesn't cover it.
-- The emulation checks the drawing logic, not real hardware: cache flushes,
-  real VRAM and register timing are out of its reach.
+- **Rotated screens:** drm_panic doesn't know about screen rotation, so on a
+  panel mounted sideways, as in some tablets, the whole panic screen comes out
+  sideways. That's how the unpatched panic screen behaves too.
+- **Compressed Intel framebuffers:** if i915 can't turn off a framebuffer's
+  compression at panic time, the whole panic screen comes out garbled, text
+  included. That's unpatched behaviour as well, and the tests don't cover it.
+- **The tests:** they check the drawing code, not real hardware. Cache
+  flushes, real video memory and register timing are beyond what they can
+  catch.
