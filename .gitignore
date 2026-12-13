@@ -1,0 +1,8 @@
+# Keep photos and their converted images out of the repository
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.ppm
+out/
+__pycache__/
