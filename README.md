@@ -2,13 +2,13 @@
 
 When the Linux kernel panics on a machine with a graphical desktop, drm_panic
 replaces whatever is on screen with a short message and an ASCII Tux. These
-patches let you add a full-colour picture of your own to that screen.
+patches add two things to that screen, and neither is part of the stock
+kernel:
 
-## What you get
-
-- **Your picture**, drawn above the panic message.
+- **Your picture**, in full colour, drawn above the panic message.
 - **The output of `uname -a`**, printed to the right of Tux, so the screen
-  shows which kernel crashed.
+  shows which kernel crashed. Stock drm_panic prints nothing next to Tux.
+  It shows even when no picture is configured.
 
 ## Quick start
 

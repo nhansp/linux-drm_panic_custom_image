@@ -11,7 +11,11 @@ Both sets contain the same three patches:
 
 1. **The picture.** This patch also adjusts drm_panic's existing KUnit test,
    which would otherwise fail because it expects only black and white pixels.
-2. **`uname -a` next to Tux.**
+2. **`uname -a` next to Tux.** Stock drm_panic draws only Tux in that corner.
+   This patch adds the version line of the running kernel to its right,
+   wrapped over as many lines as Tux is tall. It shows even when no picture is
+   configured, and it leaves the text out when not even one word fits beside
+   Tux.
 3. **A test suite** that imitates how real graphics drivers hand their screen
    to drm_panic. You only need it to run the tests described in
    [testing.md](testing.md).
