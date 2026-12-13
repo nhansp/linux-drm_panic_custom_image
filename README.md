@@ -119,53 +119,58 @@ scripts/qemu/run.py out/kernel/arch/arm64/boot/Image out/initramfs/initramfs.cpi
 `run.py` opens a QEMU window and saves screenshots of the desktop and of the
 panic screen as `desktop.png` and `panic.png`. Its options:
 
-- `--size` sets the screen resolution. The default is 1920x1080.
-- `--kunit` also runs the test suite from patch 3 and prints its result. The
-  screen drawn for each imitated driver is saved in `out/run/emul/`, together
-  with a contact sheet that shows them all side by side.
-- `--headless` runs without a window.
-- `--keep` leaves the window open on the panic screen.
+| Option | What it does |
+|---|---|
+| `--size WxH` | Sets the screen resolution. The default is 1920x1080. |
+| `--kunit` | Also runs the test suite from patch 3 and prints its result. The screen drawn for each imitated driver is saved in `out/run/emul/`, together with a contact sheet that shows them all side by side. |
+| `--headless` | Runs without a window. |
+| `--keep` | Leaves the window open on the panic screen. |
 
 The test suite sets up a screen buffer the way a driver does when a desktop
 owns the screen. It draws the panic screen into that buffer and then reads it
-back. It covers these drivers:
+back. These are the buffers it imitates:
 
-- **i915:** a linear buffer, in 8-bit and in 10-bit colour, and Y-tiled and
-  4-tiled buffers. The Y-tiled buffer is tested both mapped and as a list of
-  pages.
-- **xe:** 4-tiled buffers in system memory and in video memory, and a linear
-  buffer in video memory with 10-bit colour.
-- **amdgpu:** video memory that can only be written through the card's
-  registers, in 8-bit and in 10-bit colour, and video memory that is mapped
-  into the kernel.
-- **virtio-gpu:** a buffer made of shared memory pages.
+| Driver | Layout | Where the buffer lives | Colour depth |
+|---|---|---|---|
+| i915 | Linear | System memory pages | 8-bit |
+| i915 | Linear | System memory pages | 10-bit |
+| i915 | Y-tiled | Mapped into the kernel | 8-bit |
+| i915 | Y-tiled | System memory pages | 8-bit |
+| i915 | 4-tiled | System memory pages | 8-bit |
+| xe | 4-tiled | System memory pages | 8-bit |
+| xe | 4-tiled | Video memory | 8-bit |
+| xe | Linear | Video memory | 10-bit |
+| amdgpu | Linear | Video memory, written through the card's registers | 8-bit |
+| amdgpu | Linear | Video memory, written through the card's registers | 10-bit |
+| amdgpu | Linear | Video memory mapped into the kernel | 8-bit |
+| virtio-gpu | Linear | Shared memory pages | 8-bit |
 
 Each of these is tested at 1920x1080 and at 640x480. To pass, the screen that
 is read back has to match a plain linear drawing pixel for pixel. Nothing may
 be written outside the visible screen either.
 
-To run the scripts you need `qemu-system-aarch64`, clang and lld. If you would
-rather build with GCC, set `LLVM=0` and point `CROSS_COMPILE` at your
-toolchain. The fake desktop is built with `aarch64-linux-gnu-gcc`. The scripts
-also need Python 3 with Pillow, and `mkppm.sh` needs ImageMagick.
+To run the scripts you need these tools:
+
+| Tool | Used for |
+|---|---|
+| `qemu-system-aarch64` | Running the test kernel |
+| clang and lld | Building the kernel. To build with GCC instead, set `LLVM=0` and point `CROSS_COMPILE` at your toolchain. |
+| `aarch64-linux-gnu-gcc` | Building the fake desktop |
+| Python 3 with Pillow | Running `run.py` and saving the screens |
+| ImageMagick | Converting photos with `mkppm.sh` |
 
 ## What has been tested
 
-- **7.0 and 7.4-rc1:** built with `build-kernel.sh` and run with
-  `run.py --kunit`. All 24 test cases pass, and a real panic over the fake
-  desktop shows the picture at 1920x1080 and at 1080x2400.
-- **7.1, 7.2 and 7.3:** the patches apply cleanly, but these kernels haven't
-  been built.
-- **Real hardware:** nothing has been tried yet.
+| Kernel | Result |
+|---|---|
+| 7.0 and 7.4-rc1 | Built with `build-kernel.sh` and run with `run.py --kunit`. All 24 test cases pass, and a real panic over the fake desktop shows the picture at 1920x1080 and at 1080x2400. |
+| 7.1, 7.2 and 7.3 | The patches apply cleanly, but these kernels haven't been built. |
+| Real hardware | Nothing has been tried yet. |
 
 ## Known limits
 
-- **Rotated screens:** drm_panic doesn't know about screen rotation. On a
-  panel that is mounted sideways, as in some tablets, the whole panic screen
-  comes out sideways. The unpatched panic screen behaves the same way.
-- **Compressed Intel framebuffers:** if i915 can't turn off a framebuffer's
-  compression at panic time, the whole panic screen comes out garbled, text
-  included. That's unpatched behaviour as well, and the tests don't cover it.
-- **The tests:** they check the drawing code, not real hardware. Cache
-  flushes, real video memory and register timing are beyond what they can
-  catch.
+| Limit | What happens |
+|---|---|
+| Rotated screens | drm_panic doesn't know about screen rotation. On a panel that is mounted sideways, as in some tablets, the whole panic screen comes out sideways. The unpatched panic screen behaves the same way. |
+| Compressed Intel framebuffers | If i915 can't turn off a framebuffer's compression at panic time, the whole panic screen comes out garbled, text included. That's unpatched behaviour as well, and the tests don't cover it. |
+| What the tests can't see | They check the drawing code, not real hardware. Cache flushes, real video memory and register timing are beyond what they can catch. |
