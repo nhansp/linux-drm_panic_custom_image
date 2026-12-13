@@ -1,5 +1,10 @@
 # linux-drm_panic_custom_image
 
+<p>
+  <img src="docs/screenshots/landscape.png" alt="Panic screen on a landscape 1920x1080 display" width="560">
+  <img src="docs/screenshots/portrait.png" alt="Panic screen on a portrait 1080x1920 display" width="180">
+</p>
+
 When the Linux kernel panics on a machine with a graphical desktop, drm_panic
 replaces whatever is on screen with a short message and an ASCII Tux. These
 patches add two things to that screen, and neither is part of the stock
@@ -9,16 +14,6 @@ kernel:
 - **The output of `uname -a`**, printed to the right of Tux, so the screen
   shows which kernel crashed. Stock drm_panic prints nothing next to Tux.
   It shows even when no picture is configured.
-
-## What it looks like
-
-Captured in QEMU with a 1920x1080 and a 1080x1920 screen. The picture is a
-screenshot of a chat message, drawn between Tux and the panic message.
-
-<p>
-  <img src="docs/screenshots/landscape.png" alt="Panic screen on a landscape 1920x1080 display" width="560">
-  <img src="docs/screenshots/portrait.png" alt="Panic screen on a portrait 1080x1920 display" width="180">
-</p>
 
 ## Quick start
 
